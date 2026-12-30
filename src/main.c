@@ -1,5 +1,10 @@
+#define _GNU_SOURCE
+#include <omp.h>
+#include <stdatomic.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,10 +26,11 @@ struct row {
     char modified[32];
     char *name;
     char *target;
+    struct folder *folder;
 };
 
 static const struct row header = {
-    "Permissions", "Link", "User", "Group", "Size", "Date Modified", "Name", NULL
+    "Permissions", "Link", "User", "Group", "Size", "Date Modified", "Name", NULL, NULL
 };
 
 struct widths {
@@ -155,6 +161,269 @@ static void free_names(struct name_cache *cache) {
     }
 }
 
+// Totals for a directory in the listing. Each task accumulates its own part
+// of the tree before merging it into the directory and ".".
+struct folder {
+    dev_t device;
+    ino_t inode;
+    uintmax_t bytes;
+    int error;
+};
+
+struct partial {
+    struct folder *folder;
+    uintmax_t bytes, total;
+};
+
+// Track each multiply linked inode once per folder and once overall.
+struct hard_link {
+    dev_t device;
+    ino_t inode;
+    struct folder *folder;
+};
+
+enum { SHARD_BITS = 6, SHARDS = 1 << SHARD_BITS, MAX_WORKERS = 16 };
+struct link_table {
+    _Alignas(64) omp_lock_t lock;
+    struct hard_link *slots;
+    size_t capacity, used;
+};
+
+struct sizes {
+    struct link_table links[SHARDS];
+    struct folder root;
+    size_t dot_row;
+    size_t folders;
+    int task_limit;
+    atomic_int pending;
+};
+
+// Use the high bits to choose an independently locked table, and the low
+// bits to choose a slot within it.
+static uint64_t link_hash(ino_t inode) {
+    return (uint64_t)inode * 11400714819323198485ULL;
+}
+
+static struct hard_link *find_link(struct link_table *table, struct hard_link key, int *first) {
+    size_t index = link_hash(key.inode) & (table->capacity - 1);
+    while (table->slots[index].folder) {
+        struct hard_link *slot = &table->slots[index];
+        if (slot->inode == key.inode && slot->device == key.device) {
+            if (first) *first = 0;
+            if (slot->folder == key.folder) return slot;
+        }
+        index = (index + 1) & (table->capacity - 1);
+    }
+    return &table->slots[index];
+}
+
+static int grow_table(struct link_table *table) {
+    size_t capacity = table->capacity ? table->capacity * 2 : 64;
+    struct hard_link *entries = calloc(capacity, sizeof(*entries));
+    if (!entries) return -1;
+    size_t old_capacity = table->capacity;
+    struct hard_link *old = table->slots;
+    table->capacity = capacity;
+    table->slots = entries;
+    for (size_t i = 0; i < old_capacity; ++i) {
+        struct hard_link *link = &old[i];
+        if (link->folder) *find_link(table, *link, NULL) = *link;
+    }
+    free(old);
+    return 0;
+}
+
+static int add_file_size(struct sizes *sizes, struct partial *sum, const struct stat *st) {
+    if (!S_ISREG(st->st_mode) && !S_ISLNK(st->st_mode)) return 0;
+    int first = 1;
+    if (st->st_nlink > 1) {
+        size_t shard = link_hash(st->st_ino) >> (64 - SHARD_BITS);
+        struct link_table *table = &sizes->links[shard];
+        omp_set_lock(&table->lock);
+        if (table->used * 3 >= table->capacity * 2 && grow_table(table) < 0) {
+            omp_unset_lock(&table->lock);
+            return ENOMEM;
+        }
+        struct hard_link key = {st->st_dev, st->st_ino, sum->folder};
+        struct hard_link *link = find_link(table, key, &first);
+        int duplicate = link->folder != NULL;
+        if (!duplicate) {
+            *link = key;
+            table->used++;
+        }
+        omp_unset_lock(&table->lock);
+        if (duplicate) return 0;
+    }
+    uintmax_t bytes = (uintmax_t)st->st_size;
+    if (st->st_size < 0 || UINTMAX_MAX - sum->bytes < bytes ||
+        (first && UINTMAX_MAX - sum->total < bytes)) return EOVERFLOW;
+    sum->bytes += bytes;
+    if (first) sum->total += bytes;
+    return 0;
+}
+
+struct ancestor {
+    dev_t device;
+    ino_t inode;
+    const struct ancestor *parent;
+};
+
+static int scan_dir(int fd, const struct ancestor *ancestors, struct sizes *sizes,
+                    struct partial *sum);
+
+static void scan_task(int fd, const struct ancestor *path, struct sizes *sizes,
+                      struct folder *folder) {
+    struct partial sum = {.folder = folder};
+    int err = scan_dir(fd, path, sizes, &sum);
+    #pragma omp critical(merge_sizes)
+    {
+        if (UINTMAX_MAX - folder->bytes < sum.bytes ||
+            UINTMAX_MAX - sizes->root.bytes < sum.total) err = EOVERFLOW;
+        if (err) {
+            folder->error = err;
+        } else {
+            folder->bytes += sum.bytes;
+            sizes->root.bytes += sum.total;
+        }
+    }
+}
+
+// Only queue a few open directories per worker. A queued task can outlive
+// its parent, so it needs a private copy of the cycle detection chain.
+static int queue_subtree(int fd, const struct ancestor *node, struct sizes *sizes,
+                         struct folder *folder) {
+    if (atomic_load_explicit(&sizes->pending, memory_order_relaxed) >= sizes->task_limit)
+        return 0;
+
+    enum { MAX_QUEUED_DEPTH = 32 };
+    struct ancestor path[MAX_QUEUED_DEPTH];
+    int depth = 0;
+    for (; node; node = node->parent) {
+        if (depth == MAX_QUEUED_DEPTH) return 0;
+        path[depth++] = *node;
+    }
+
+    atomic_fetch_add(&sizes->pending, 1);
+    #pragma omp task firstprivate(fd, path, depth, sizes, folder)
+    {
+        for (int i = 0; i < depth - 1; i++) path[i].parent = &path[i + 1];
+        scan_task(fd, path, sizes, folder);
+        atomic_fetch_sub(&sizes->pending, 1);
+    }
+    return 1;
+}
+
+// This call owns fd. Read entries in batches without allocating a DIR
+// stream and querying the descriptor flags for every subdirectory.
+static int scan_dir(int fd, const struct ancestor *ancestors, struct sizes *sizes,
+                    struct partial *sum) {
+    int error = 0;
+    enum { READ_SIZE = 16384 };
+    char *buf = malloc(READ_SIZE);
+    if (!buf) {
+        close(fd);
+        return ENOMEM;
+    }
+    ssize_t length = 0, offset = 0;
+    for (;;) {
+        if (offset == length) {
+            length = getdents64(fd, buf, READ_SIZE);
+            if (length <= 0) {
+                if (length < 0) error = errno;
+                break;
+            }
+            offset = 0;
+        }
+        struct dirent64 *entry = (struct dirent64 *)(buf + offset);
+        offset += entry->d_reclen;
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        struct stat info;
+        if (entry->d_type != DT_DIR) {
+            if (fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) < 0) {
+                error = errno;
+                break;
+            }
+            if (!S_ISDIR(info.st_mode)) {
+                error = add_file_size(sizes, sum, &info);
+                if (error) break;
+                continue;
+            }
+        }
+
+        int child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child < 0) {
+            error = errno;
+            break;
+        }
+        if (fstat(child, &info) < 0) {
+            error = errno;
+            close(child);
+            break;
+        }
+        for (const struct ancestor *a = ancestors; a; a = a->parent) {
+            if (a->device == info.st_dev && a->inode == info.st_ino) {
+                error = ELOOP;
+                break;
+            }
+        }
+        if (error) {
+            close(child);
+            break;
+        }
+        struct ancestor next = {info.st_dev, info.st_ino, ancestors};
+        if (queue_subtree(child, &next, sizes, sum->folder)) continue;
+        error = scan_dir(child, &next, sizes, sum);
+        if (error) break;
+    }
+    free(buf);
+    close(fd);
+    return error;
+}
+
+static int prepare_size(struct row *row, const struct stat *st, struct sizes *sizes, size_t index) {
+    row->folder = NULL;
+    if (!S_ISDIR(st->st_mode)) {
+        snprintf(row->size, sizeof(row->size), "%jd", (intmax_t)st->st_size);
+        if (!show_all) return 0;
+        struct partial sum = {.folder = &sizes->root};
+        int error = add_file_size(sizes, &sum, st);
+        if (error) return error;
+        if (UINTMAX_MAX - sizes->root.bytes < sum.total) return EOVERFLOW;
+        sizes->root.bytes += sum.total;
+    } else if (!strcmp(row->name, ".") || !strcmp(row->name, "..")) {
+        if (row->name[1] == '\0') sizes->dot_row = index;
+        strcpy(row->size, "-");
+    } else {
+        row->folder = malloc(sizeof(*row->folder));
+        if (!row->folder) return ENOMEM;
+        *row->folder = (struct folder){.device = st->st_dev, .inode = st->st_ino};
+        sizes->folders++;
+    }
+    return 0;
+}
+
+static void scan_folders(int fd, struct row *rows, size_t count, struct sizes *sizes) {
+    if (!sizes->folders) return;
+    int workers = omp_get_max_threads();
+    if (workers > MAX_WORKERS) workers = MAX_WORKERS;
+    sizes->task_limit = workers > 1 ? 3 * workers : 0;
+
+    // The implicit barrier waits for all subtree tasks before we print.
+    #pragma omp parallel for num_threads(workers) schedule(dynamic, 1)
+    for (size_t i = 0; i < count; i++) {
+        struct folder *folder = rows[i].folder;
+        if (!folder) continue;
+        int child = openat(fd, rows[i].name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child < 0) {
+            folder->error = errno;
+            continue;
+        }
+        struct ancestor root = {folder->device, folder->inode, NULL};
+        scan_task(child, &root, sizes, folder);
+    }
+}
+
 static int format_row(struct row *row, const char *name, const struct stat *st,
                       struct name_cache *cache) {
     row->user = cached_name(cache, USER, st->st_uid);
@@ -164,7 +433,6 @@ static int format_row(struct row *row, const char *name, const struct stat *st,
     strcpy(row->perms, "----------");
     permission_string(st->st_mode, row->perms);
     snprintf(row->links, sizeof(row->links), "%lu", (unsigned long)st->st_nlink);
-    snprintf(row->size, sizeof(row->size), "%ld", (long)st->st_size);
 
     struct tm tm_info;
     if (!localtime_r(&st->st_mtime, &tm_info) ||
@@ -207,6 +475,8 @@ int listdir(const char *path) {
 
     int status = 0;
     int link_error = 0;
+    int size_error = 0;
+    struct sizes sizes = {.dot_row = SIZE_MAX};
     struct row *rows = NULL;
     size_t count = 0, capacity = 0;
     struct widths widths = {0};
@@ -214,13 +484,24 @@ int listdir(const char *path) {
 
     struct name_cache cache = {0};
     tzset();
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
+    for (size_t i = 0; i < SHARDS; i++) omp_init_lock(&sizes.links[i].lock);
+
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno) {
+                perror(path);
+                size_error = 1;
+            }
+            break;
+        }
         if (!show_all && entry->d_name[0] == '.') continue;
 
         struct stat st;
         if (fstatat(dirfd(dir), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
             perror(entry->d_name);
+            size_error = 1;
             continue;
         }
 
@@ -241,6 +522,14 @@ int listdir(const char *path) {
             status = 1;
             break;
         }
+        int error = prepare_size(row, &st, &sizes, count);
+        if (error) {
+            fprintf(stderr, "Cannot calculate size of %s/%s: %s\n",
+                    path, row->name, strerror(error));
+            size_error = 1;
+            strcpy(row->size, "?");
+        }
+
         row->target = NULL;
         if (S_ISLNK(st.st_mode)) {
             row->target = read_link_target(dirfd(dir), row->name, st.st_size);
@@ -249,10 +538,38 @@ int listdir(const char *path) {
                 link_error = 1;
             }
         }
-        measure_row(&widths, row);
         count++;
     }
+    if (!status) scan_folders(dirfd(dir), rows, count, &sizes);
     closedir(dir);
+    for (size_t i = 0; i < SHARDS; i++) {
+        omp_destroy_lock(&sizes.links[i].lock);
+        free(sizes.links[i].slots);
+    }
+    for (size_t i = 0; i < count; i++) {
+        struct row *row = &rows[i];
+        struct folder *folder = row->folder;
+        if (folder) {
+            if (folder->error) {
+                fprintf(stderr, "Cannot calculate size of %s/%s: %s\n",
+                        path, row->name, strerror(folder->error));
+                strcpy(row->size, "?");
+                size_error = 1;
+            } else {
+                snprintf(row->size, sizeof(row->size), "%ju", folder->bytes);
+            }
+            free(folder);
+            row->folder = NULL;
+        }
+        measure_row(&widths, row);
+    }
+    // Reuse the walk of each child instead of scanning the tree again for ".".
+    if (sizes.dot_row != SIZE_MAX) {
+        struct row *dot = &rows[sizes.dot_row];
+        if (size_error) strcpy(dot->size, "?");
+        else snprintf(dot->size, sizeof(dot->size), "%ju", sizes.root.bytes);
+        measure_row(&widths, dot);
+    }
 
     if (!status && count > 1) {
         struct row *buffer = malloc((count / 2) * sizeof(*buffer));
@@ -277,7 +594,7 @@ int listdir(const char *path) {
     }
     free(rows);
     free_names(&cache);
-    return status || link_error;
+    return status || link_error || size_error;
 }
 
 void permission_string(mode_t mode, char *perms) {
